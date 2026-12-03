@@ -1,0 +1,51 @@
+name: Commit identity audit
+
+# Daily check that every recent public commit across raintree-technology,
+# betteroff-finance and zacharyr0th uses a GitHub noreply author and committer.
+# Catches commits the local pre-commit hook can't see (web editor, cloud agents,
+# new machines). Logs name only the repo and short SHA, never the address.
+
+on:
+  schedule:
+    - cron: "17 14 * * *"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: Days of history to check
+        default: "2"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check recent commit identities
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days || '2' }}
+          OWNERS: raintree-technology betteroff-finance zacharyr0th
+        run: |
+          set -euo pipefail
+          SINCE=$(date -u -d "$DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)
+          bad="$RUNNER_TEMP/identity-bad"; : > "$bad"
+          for owner in $OWNERS; do
+            kind=orgs; [ "$owner" = zacharyr0th ] && kind=users
+            for repo in $(gh api "$kind/$owner/repos?per_page=100" --paginate --jq '.[] | select((.private|not) and (.archived|not) and (.fork|not)) | .full_name'); do
+              { gh api "repos/$repo/commits?since=$SINCE&per_page=100" --paginate \
+                  --jq '.[] | [.sha[0:7], .commit.author.email, .commit.committer.email] | @tsv' 2>/dev/null || true; } |
+              while IFS=$'\t' read -r sha a c; do
+                for e in "$a" "$c"; do
+                  case "$e" in
+                    *@users.noreply.github.com|noreply@github.com) ;;
+                    *) echo "::error::$repo $sha has a commit identity that is not a GitHub noreply address"; echo x >> "$bad" ;;
+                  esac
+                done
+              done
+            done
+          done
+          n=$(wc -l < "$bad" | tr -d ' ')
+          echo "Flagged identities: $n"
+          [ "$n" = 0 ]
